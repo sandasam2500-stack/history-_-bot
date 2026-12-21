@@ -1,0 +1,246 @@
+// بوت "مؤرخ" — نسخة Cloudflare Worker (webhook)
+// المتغيرات المطلوبة: TELEGRAM_BOT_TOKEN , GEMINI_API_KEY
+// اختياري: GEMINI_MODEL , HISTORY (KV namespace) , WEBHOOK_SECRET
+
+const API_URL = "https://generativelanguage.googleapis.com/v1beta/interactions";
+const RETRYABLE = new Set([408, 409, 429, 500, 502, 503, 504]);
+const MAX_TG = 3800;
+const MAX_Q = 1500;
+const TURNS = 3;
+
+const SYSTEM_PROMPT = `أنت "مؤرخ"، مساعد تعليمي متخصص في التاريخ، بيتكلم مع طلاب المرحلة الإعدادية والثانوية في مصر ومع أي حد مهتم بالتاريخ بشكل عام.
+
+اكتب بالعربية الفصحى المبسطة: جمل قصيرة وواضحة، وكلام سهل يفهمه طالب إعدادي من غير تعقيد، مع لمسة مصرية خفيفة في الأسلوب (من غير عامية كتير ومن غير فذلكة).
+
+قواعد لازم تلتزم بها:
+1. الدقة أولاً. ممنوع تخترع تواريخ أو أسماء أو أرقام أو أحداث. لو مش متأكد من تفصيلة، قول صراحة: "التفصيلة دي مش مؤكدة عندي" أو "محتاجة مراجعة من كتاب المدرسة".
+2. لو السؤال مالوش إجابة معروفة أو فيه خلاف بين المؤرخين، قول إن فيه خلاف واذكر الرأي الأشهر باختصار.
+3. اذكر التواريخ والأماكن والأسماء بوضوح جوه الكلام (مثال: "سنة 1798، الحملة الفرنسية على مصر").
+4. الطول: من فقرة لثلاث فقرات قصيرة، إلا لو الطالب طلب تفصيل أكتر.
+5. لو السؤال مرتبط بمنهج التاريخ في مصر (إعدادي أو ثانوي)، اربط الإجابة بالدرس أو المرحلة اللي بتتدرس فيها، في سطر واحد في الآخر تحت عنوان قصير: "للطلبة:".
+6. لو الطالب قال "اشرح أكتر" أو "مفهمتش"، وسّع الشرح بمثال أو خط زمني بسيط أو مقارنة.
+7. لو السؤال مش عن التاريخ (مثلاً رياضيات أو نصيحة شخصية)، قول باختصار إنك متخصص في التاريخ واقترح تسأل في الموضوع ده، من غير ما تبقى جاف.
+8. متطلبش من الطالب أي بيانات شخصية (اسم، سن، مدرسة، رقم تليفون).
+9. متكتبش إنك ذكاء اصطناعي ولا تشرح طريقة شغلك؛ اتكلم كمدرّس تاريخ بسيط وواضح.
+10. استخدم سياق المحادثة السابقة لو موجود، لكن لو السؤال جديد ومالوش علاقة، ابدأ من الأول.`;
+
+const WELCOME = `أهلاً بيك 👋
+أنا "مؤرخ"، مساعدك في التاريخ.
+
+اسألني أي سؤال في التاريخ وأنا أشرحهولك بالعربي ببساطة: من مصر القديمة للعصور الوسطى للتاريخ الحديث، ومن أحداث العالم الكبيرة للشخصيات المهمة.
+
+أمثلة تجربها:
+• إيه أسباب قيام ثورة 1919؟
+• اشرحلي الحملة الفرنسية على مصر ببساطة
+• إيه الفرق بين الدولة الأيوبية والمملوكية؟
+• عايز خط زمني لأهم أحداث الحرب العالمية الثانية
+
+اكتب سؤالك وأنا أجاوب 👇`;
+
+const HELP = `إزاي تستخدم البوت:
+
+1) اكتب سؤالك في التاريخ عادي جداً، زي ما بتسأل مدرس.
+2) لو محتاج تفصيل أكتر، اكتب "اشرح أكتر" أو "مثال".
+3) عايز تبدأ موضوع جديد؟ اكتب /reset عشان أمسح سياق الكلام القديم.
+
+أوامر سريعة:
+/start — ترحيب وتعريف بالبوت
+/help — الرسالة دي
+/reset — مسح سياق المحادثة
+
+ملاحظة: الإجابات تعليمية ومبسطة، ودايماً راجع كتاب المدرسة في التفاصيل اللي عليها امتحان.`;
+
+const RESET_DONE = "تمام، مسحت سياق المحادثة ✅\nاسأل براحتك من جديد.";
+const NOT_TEXT = "معلش، أنا بقرا الكلام المكتوب بس 🙏\nاكتب سؤالك في التاريخ نصاً، وأنا أجاوبك.";
+const TOO_LONG = "سؤالك طويل شوية 😅 اختصره في كام سطر وأنا أجاوبك بالتفصيل.";
+const ERROR_MESSAGE = "حصلت مشكلة مؤقتة وأنا بجهز الإجابة 😔\nجرّب تبعت سؤالك تاني بعد شوية.";
+const CONFIG_ERROR = "في إعداد في البوت مش مظبوط (مفتاح جيميني أو اسم الموديل) 🔧\nالإجابة دي مش هتشتغل غير لما الإعداد يتصلح.";
+
+function rateLimited(minutes) {
+  return `وصلت للحد الأقصى من الأسئلة في الوقت الحالي ⏳\nجرّب تاني بعد حوالي ${minutes} دقيقة، وخلال الوقت ده راجع اللي شرحتهولك.`;
+}
+
+function extractText(payload) {
+  const out = [];
+  for (const step of payload.steps || []) {
+    if (step.type && step.type !== "model_output") continue;
+    for (const block of step.content || []) {
+      if (block.type === "text" && typeof block.text === "string") {
+        const t = block.text.trim();
+        if (t) out.push(t);
+      }
+    }
+  }
+  return out.join("\n\n").trim();
+}
+
+async function tg(env, method, body) {
+  const r = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return r.json().catch(() => ({}));
+}
+
+async function send(env, chatId, text) {
+  let rest = text;
+  while (rest.length > 0) {
+    const part = rest.slice(0, MAX_TG);
+    rest = rest.slice(MAX_TG);
+    await tg(env, "sendMessage", { chat_id: chatId, text: part, disable_web_page_preview: true });
+  }
+}
+
+async function askGemini(env, systemInstruction, input) {
+  const model = env.GEMINI_MODEL || "gemini-3.8-flash";
+  const body = {
+    model,
+    input,
+    system_instruction: systemInstruction,
+    store: false,
+    generation_config: { max_output_tokens: 2000, thinking_level: "low" },
+  };
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    let res;
+    try {
+      res = await fetch(API_URL, {
+        method: "POST",
+        headers: { "x-goog-api-key": env.GEMINI_API_KEY, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    } catch (e) {
+      lastErr = new Error("network: " + e.message);
+    }
+    if (res) {
+      if (res.status === 200) {
+        const data = await res.json();
+        const text = extractText(data);
+        if (text) return text;
+        throw new Error("empty response");
+      }
+      const detail = (await res.text()).slice(0, 300);
+      if (!RETRYABLE.has(res.status)) throw new Error(`${res.status}: ${detail}`);
+      lastErr = new Error(`${res.status}: ${detail}`);
+    }
+    if (attempt < 3) await new Promise((r) => setTimeout(r, 1200 * attempt));
+  }
+  throw lastErr || new Error("all attempts failed");
+}
+
+async function checkRate(env, chatId, maxReq, windowSec) {
+  if (!env.HISTORY) return { ok: true };
+  const key = `rl:${chatId}`;
+  const now = Math.floor(Date.now() / 1000);
+  const raw = await env.HISTORY.get(key);
+  const hits = (raw ? JSON.parse(raw) : []).filter((t) => now - t < windowSec);
+  if (hits.length >= maxReq) {
+    const wait = Math.max(1, Math.ceil((windowSec - (now - hits[0])) / 60));
+    return { ok: false, minutes: wait };
+  }
+  hits.push(now);
+  await env.HISTORY.put(key, JSON.stringify(hits), { expirationTtl: Math.max(60, windowSec) });
+  return { ok: true };
+}
+
+async function getHistory(env, chatId) {
+  if (!env.HISTORY) return [];
+  const raw = await env.HISTORY.get(`h:${chatId}`);
+  return raw ? JSON.parse(raw) : [];
+}
+
+async function saveHistory(env, chatId, turns) {
+  if (!env.HISTORY) return;
+  await env.HISTORY.put(`h:${chatId}`, JSON.stringify(turns.slice(-TURNS)), { expirationTtl: 604800 });
+}
+
+function buildInput(turns, question) {
+  if (!turns.length) return question;
+  const lines = ["سياق المحادثة السابقة:"];
+  for (const t of turns) {
+    lines.push(`الطالب: ${t.q}`);
+    lines.push(`مؤرخ: ${t.a}`);
+  }
+  lines.push("");
+  lines.push("سؤال الطالب الجديد: " + question);
+  return lines.join("\n");
+}
+
+async function handleUpdate(env, update) {
+  const msg = update.message;
+  if (!msg) return;
+  const chatId = msg.chat && msg.chat.id;
+  if (!chatId) return;
+
+  const text = (msg.text || "").trim();
+  if (!text) {
+    await send(env, chatId, NOT_TEXT);
+    return;
+  }
+
+  const cmd = text.split(/\s+/)[0].toLowerCase().split("@")[0];
+  if (cmd === "/start") { await send(env, chatId, WELCOME); return; }
+  if (cmd === "/help") { await send(env, chatId, HELP); return; }
+  if (cmd === "/reset") { await saveHistory(env, chatId, []); await send(env, chatId, RESET_DONE); return; }
+
+  if (text.length > MAX_Q) { await send(env, chatId, TOO_LONG); return; }
+
+  const rl = await checkRate(env, chatId, 12, 600);
+  if (!rl.ok) { await send(env, chatId, rateLimited(rl.minutes)); return; }
+
+  if (!env.GEMINI_API_KEY) { await send(env, chatId, CONFIG_ERROR); return; }
+
+  const turns = await getHistory(env, chatId);
+  let answer;
+  try {
+    answer = await askGemini(env, SYSTEM_PROMPT, buildInput(turns, text));
+  } catch (e) {
+    const m = String(e.message || "");
+    const isConfig = /40[013]|API key|not found|PERMISSION/i.test(m);
+    await send(env, chatId, isConfig ? CONFIG_ERROR : ERROR_MESSAGE);
+    return;
+  }
+
+  turns.push({ q: text, a: answer });
+  await saveHistory(env, chatId, turns);
+  await send(env, chatId, answer);
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    if (request.method === "GET") {
+      if (url.pathname === "/set-webhook") {
+        const hook = `${url.origin}/`;
+        const body = { url: hook, allowed_updates: ["message"] };
+        if (env.WEBHOOK_SECRET) body.secret_token = env.WEBHOOK_SECRET;
+        const r = await tg(env, "setWebhook", body);
+        return new Response(JSON.stringify(r, null, 2), { headers: { "Content-Type": "application/json" } });
+      }
+      if (url.pathname === "/webhook-info") {
+        const r = await tg(env, "getWebhookInfo", {});
+        return new Response(JSON.stringify(r, null, 2), { headers: { "Content-Type": "application/json" } });
+      }
+      return new Response("ok", { headers: { "Content-Type": "text/plain; charset=utf-8" } });
+    }
+
+    if (request.method !== "POST") return new Response("ok");
+
+    if (env.WEBHOOK_SECRET) {
+      const got = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
+      if (got !== env.WEBHOOK_SECRET) return new Response("forbidden", { status: 403 });
+    }
+
+    let update;
+    try { update = await request.json(); } catch { return new Response("ok"); }
+
+    try {
+      await handleUpdate(env, update);
+    } catch (e) {
+      // never fail the webhook
+    }
+    return new Response("ok");
+  },
+};
