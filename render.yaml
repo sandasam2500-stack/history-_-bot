@@ -1,0 +1,23 @@
+# ملف إعداد النشر على Render — بيخلي النشر زرار واحد.
+services:
+  - type: web
+    name: history-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install python-telegram-bot==22.8 "httpx>=0.27,<0.29"
+    startCommand: python history_bot.py
+    healthCheckPath: /healthz
+    autoDeployTrigger: off
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.8-flash
+      - key: THINKING_LEVEL
+        value: low
+      - key: RATE_LIMIT_REQUESTS
+        value: "12"
+      - key: RATE_LIMIT_WINDOW_SECONDS
+        value: "600"
