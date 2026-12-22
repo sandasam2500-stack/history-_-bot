@@ -1,9 +1,8 @@
 // بوت "مؤرخ" — نسخة Cloudflare Worker (webhook)
-// المتغيرات المطلوبة: TELEGRAM_BOT_TOKEN , GEMINI_API_KEY
-// اختياري: GEMINI_MODEL , HISTORY (KV namespace) , WEBHOOK_SECRET
+// المطلوب: TELEGRAM_BOT_TOKEN , GEMINI_API_KEY
+// اختياري: HISTORY (KV) , WEBHOOK_SECRET , ADMIN_ID , GEMINI_MODEL
 
 const API_URL = "https://generativelanguage.googleapis.com/v1beta/interactions";
-const RETRYABLE = new Set([408, 409, 429, 500, 502, 503, 504]);
 const MAX_TG = 3800;
 const MAX_Q = 1500;
 const TURNS = 3;
@@ -64,6 +63,17 @@ const CONFIG_ERROR = "في إعداد في البوت مش مظبوط (مفتا�
 
 function rateLimited(minutes) {
   return `وصلت للحد الأقصى من الأسئلة في الوقت الحالي ⏳\nجرّب تاني بعد حوالي ${minutes} دقيقة، وخلال الوقت ده راجع اللي شرحتهولك.`;
+}
+
+// لو حد الحفظ اليومي خلص، البوت يكمل يرد من غير ما يقف
+async function kvPut(env, key, value, options) {
+  try {
+    await env.HISTORY.put(key, value, options);
+    return true;
+  } catch (e) {
+    console.log("KV put failed: " + e.message);
+    return false;
+  }
 }
 
 function extractText(payload) {
@@ -128,11 +138,11 @@ async function handleCallback(env, cq) {
   }
 }
 
-async function askGemini(env, systemInstruction, input) {
+async function askGemini(env, systemInstruction, input, maxTokens) {
   const key = String(env.GEMINI_API_KEY || "").trim();
   const models = [];
   if (env.GEMINI_MODEL) models.push(String(env.GEMINI_MODEL).trim());
-  for (const m of ["gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.1-flash-lite"]) {
+  for (const m of ["gemini-3.1-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash"]) {
     if (!models.includes(m)) models.push(m);
   }
   let lastErr = null;
@@ -142,7 +152,7 @@ async function askGemini(env, systemInstruction, input) {
       input,
       system_instruction: systemInstruction,
       store: false,
-      generation_config: { max_output_tokens: 2000, thinking_level: "low" },
+      generation_config: { max_output_tokens: maxTokens || 2000, thinking_level: "low" },
     };
     for (let attempt = 1; attempt <= 2; attempt++) {
       let res;
@@ -185,7 +195,7 @@ async function checkRate(env, chatId, maxReq, windowSec) {
     return { ok: false, minutes: wait };
   }
   hits.push(now);
-  await env.HISTORY.put(key, JSON.stringify(hits), { expirationTtl: Math.max(60, windowSec) });
+  await kvPut(env, key, JSON.stringify(hits), { expirationTtl: Math.max(60, windowSec) });
   return { ok: true };
 }
 
@@ -197,7 +207,7 @@ async function getHistory(env, chatId) {
 
 async function saveHistory(env, chatId, turns) {
   if (!env.HISTORY) return;
-  await env.HISTORY.put(`h:${chatId}`, JSON.stringify(turns.slice(-TURNS)), { expirationTtl: 604800 });
+  await kvPut(env, `h:${chatId}`, JSON.stringify(turns.slice(-TURNS)), { expirationTtl: 604800 });
 }
 
 function buildInput(turns, question) {
@@ -220,7 +230,7 @@ async function getProfile(env, chatId) {
 
 async function saveProfile(env, chatId, prof) {
   if (!env.HISTORY) return;
-  await env.HISTORY.put(`p:${chatId}`, JSON.stringify(prof));
+  await kvPut(env, `p:${chatId}`, JSON.stringify(prof));
 }
 
 function profileLine(prof) {
@@ -232,11 +242,113 @@ function profileLine(prof) {
   return who + "السائل مهتم بالتاريخ وليس طالب مدرسة. وسّع في المعلومات والسياق والروايات.";
 }
 
+function looksLikeQuestion(text) {
+  if (/[؟?]/.test(text) || text.length > 40) return true;
+  return /^(ايه|إيه|ليه|ازاي|إزاي|اشرح|مين|امتى|إمتى|فين|عايز|عاوز|ماذا|متى|كيف|لماذا|ما |من هو)/.test(text);
+}
+
+const EXTRACT_SYS = "أنت بتستخرج نص من مادة دراسية. رجّع النص كامل زي ما هو، من غير تعليق أو تلخيص أو إضافات، وحافظ على ترتيب العناوين والنقط والقوايم.";
+
+function toBase64(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+const MAT_LIMIT = 40000;
+
+async function getMaterial(env) {
+  if (!env.HISTORY) return "";
+  const shared = await env.HISTORY.get("mat");
+  return shared ? shared.slice(0, MAT_LIMIT) : "";
+}
+
+async function handleMaterial(env, chatId, msg) {
+  const adminId = String(env.ADMIN_ID || "").trim();
+  if (adminId) {
+    if (String(chatId) !== adminId) {
+      await send(env, chatId, "رفع الملفات للمدرس بس 🙏 اكتب سؤالك وأنا أجاوبك.");
+      return;
+    }
+  } else if (env.HISTORY) {
+    const owner = await env.HISTORY.get("mat:owner");
+    if (owner && String(owner) !== String(chatId)) {
+      await send(env, chatId, "رفع الملفات للمدرس بس 🙏 اكتب سؤالك وأنا أجاوبك.");
+      return;
+    }
+    if (!owner) await kvPut(env, "mat:owner", String(chatId));
+  }
+  if (!env.HISTORY) {
+    await send(env, chatId, "الذاكرة مش متظبطة، فمش هقدر أحفظ الملف 🙏");
+    return;
+  }
+  const doc = msg.document || (msg.photo && msg.photo[msg.photo.length - 1]);
+  if (!doc || !doc.file_id) {
+    await send(env, chatId, "معلش، مش لاقي الملف ده 🙏");
+    return;
+  }
+  const mime = msg.document ? String(msg.document.mime_type || "") : "image/jpeg";
+  const isPdf = /pdf/i.test(mime);
+  const isImg = /^image\//i.test(mime);
+  if (!isPdf && !isImg) {
+    await send(env, chatId, "دلوقتي بقرا PDF أو صورة بس. حوّلي الملف PDF وابعته تاني 🙏");
+    return;
+  }
+  await send(env, chatId, "استلمت الملف، بقراه دلوقتي… ⏳");
+  const f = await tg(env, "getFile", { file_id: doc.file_id });
+  const path = f && f.result && f.result.file_path;
+  if (!path) {
+    await send(env, chatId, "معلش، مش عارف أنزّل الملف. ابعته تاني.");
+    return;
+  }
+  const bin = await fetch(`https://api.telegram.org/file/bot${env.TELEGRAM_BOT_TOKEN}/${path}`);
+  if (!bin.ok) {
+    await send(env, chatId, "معلش، التنزيل فشل. ابعته تاني.");
+    return;
+  }
+  const b64 = toBase64(await bin.arrayBuffer());
+  let text = "";
+  try {
+    text = await askGemini(
+      env,
+      EXTRACT_SYS,
+      [
+        { type: isPdf ? "document" : "image", data: b64, mime_type: isPdf ? "application/pdf" : mime },
+        { type: "text", text: "استخرج كل النص الموجود في الملف." },
+      ],
+      8000
+    );
+  } catch (e) {
+    await send(env, chatId, "معلش، مش قادر أقرا الملف ده. جرّب ملف تاني أو أصغر.");
+    return;
+  }
+  text = String(text || "").trim();
+  if (text.length < 20) {
+    await send(env, chatId, "الملف طلع فاضي أو مش مقروء. جرّب ملف تاني.");
+    return;
+  }
+  if (!(await kvPut(env, "mat", text))) {
+    await send(env, chatId, "معلش، مقدرتش أحفظ الملف. ممكن يكون حد الحفظ اليومي خلص، جرّبي بكرة.");
+    return;
+  }
+  const cut = text.length > MAT_LIMIT ? `\n⚠️ الملف طويل، فهستخدم أول ${MAT_LIMIT} حرف بس.` : "";
+  await send(env, chatId, `قريت الملف ✅ (${text.length} حرف)\nمن دلوقتي هجاوب من المادة دي الأول، وأقولك لو السؤال مش موجود فيها.${cut}`);
+}
+
 async function handleUpdate(env, update) {
   const msg = update.message;
   if (!msg) return;
   const chatId = msg.chat && msg.chat.id;
   if (!chatId) return;
+
+  if (msg.document || msg.photo) {
+    await handleMaterial(env, chatId, msg);
+    return;
+  }
 
   const text = (msg.text || "").trim();
   if (!text) {
@@ -257,22 +369,33 @@ async function handleUpdate(env, update) {
   if (cmd === "/reset") { await saveHistory(env, chatId, []); await send(env, chatId, RESET_DONE); return; }
 
   if (env.HISTORY && prof && prof.step === "name") {
-    const name = text.replace(/^(انا|أنا|اسمي|اسمى|أنا اسمي|انا اسمي)\s*/i, "").slice(0, 40).trim() || "صديقي";
-    await saveProfile(env, chatId, { name, step: "role" });
-    await sendKeyboard(env, chatId, `تشرفنا يا ${name} 👋\n\nانت في صف كام؟ اختار من تحت:`, GRADE_KEYBOARD);
-    return;
+    if (looksLikeQuestion(text)) {
+      // سأل على طول من غير ما يقول اسمه: نجاوبه
+      await saveProfile(env, chatId, {});
+    } else {
+      const name = text.replace(/^(انا|أنا|اسمي|اسمى|أنا اسمي|انا اسمي)\s*/i, "").slice(0, 40).trim() || "صديقي";
+      await saveProfile(env, chatId, { name, step: "role" });
+      await sendKeyboard(env, chatId, `تشرفنا يا ${name} 👋\n\nانت في صف كام؟ اختار من تحت:`, GRADE_KEYBOARD);
+      return;
+    }
   }
 
   if (env.HISTORY && prof && prof.step === "role") {
-    if (/مش طالب|مش طالبة|مش مدرسة|خريج|لست طالب|مش طالب مدرسة/.test(text)) {
+    if (looksLikeQuestion(text)) {
+      await saveProfile(env, chatId, { name: prof.name });
+    } else if (/مش طالب|مش طالبة|مش مدرسة|خريج|لست طالب/.test(text)) {
       await saveProfile(env, chatId, { name: prof.name, role: "enthusiast" });
       await send(env, chatId, `تمام يا ${prof.name} 👍\nهبقى أحكيلك الحكاية كاملة — السياق والأسباب والروايات، مش معلومات جافة.\n\nاسأل براحتك.`);
-    } else {
-      const grade = text.slice(0, 60).trim();
+      return;
+    } else if (/إعدادي|اعدادي|ثانوي|ابتدائي|جامعة/.test(text)) {
+      const grade = text.slice(0, 60);
       await saveProfile(env, chatId, { name: prof.name, role: "student", grade });
       await send(env, chatId, `تمام يا ${prof.name} 👍\nهبقى أشرحلك على قد منهج ${grade} بالظبط، وأقولك الدرس، ومن غير حشو.\n\nاسأل براحتك.`);
+      return;
+    } else {
+      await sendKeyboard(env, chatId, "اختار صفك من الأزرار دي 👇", GRADE_KEYBOARD);
+      return;
     }
-    return;
   }
 
   if (text.length > MAX_Q) { await send(env, chatId, TOO_LONG); return; }
@@ -286,7 +409,12 @@ async function handleUpdate(env, update) {
   let answer;
   try {
     const pl = profileLine(prof);
-    const system = pl ? SYSTEM_PROMPT + "\n\nمعلومات عن السائل:\n" + pl : SYSTEM_PROMPT;
+    const mat = await getMaterial(env);
+    let system = pl ? SYSTEM_PROMPT + "\n\nمعلومات عن السائل:\n" + pl : SYSTEM_PROMPT;
+    if (mat) {
+      system += "\n\nالمادة الرسمية للمعلم (دي المرجع الأول، اعتمد عليها قبل أي معلومة تانية):\n" + mat;
+      system += "\n\nلو السؤال مش موجود في المادة دي، جاوب من معرفتك العامة، ووضّح في سطر قصير في الآخر إن دي مش في الملزمة.";
+    }
     answer = await askGemini(env, system, buildInput(turns, text));
   } catch (e) {
     const m = String(e.message || "");
@@ -314,25 +442,6 @@ export default {
         const info = await tg(env, "getWebhookInfo", {});
         return new Response(JSON.stringify({ set: r, info }, null, 2), { headers: { "Content-Type": "application/json" } });
       }
-      if (url.pathname === "/debug") {
-        const key = String(env.GEMINI_API_KEY || "").trim();
-        const out = { key_present: !!key, key_len: key.length, token_present: !!env.TELEGRAM_BOT_TOKEN, history_bound: !!env.HISTORY, results: [] };
-        for (const model of ["gemini-3.1-flash-lite"]) {
-          try {
-            const r = await fetch(API_URL, {
-              method: "POST",
-              headers: { "x-goog-api-key": key, "Content-Type": "application/json" },
-              body: JSON.stringify({ model, input: "قل مرحبا", store: false, generation_config: { max_output_tokens: 64 } }),
-              signal: AbortSignal.timeout(15000),
-            });
-            const t = (await r.text()).slice(0, 400);
-            out.results.push({ model, status: r.status, body: t });
-          } catch (e) {
-            out.results.push({ model, error: String(e.message || e) });
-          }
-        }
-        return new Response(JSON.stringify(out, null, 2), { headers: { "Content-Type": "application/json; charset=utf-8" } });
-      }
       if (url.pathname === "/webhook-info") {
         const r = await tg(env, "getWebhookInfo", {});
         return new Response(JSON.stringify(r, null, 2), { headers: { "Content-Type": "application/json" } });
@@ -358,6 +467,7 @@ export default {
       }
     } catch (e) {
       // never fail the webhook
+      console.log("update failed: " + e.message);
     }
     return new Response("ok");
   },
