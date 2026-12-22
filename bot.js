@@ -307,10 +307,12 @@ export default {
     if (request.method === "GET") {
       if (url.pathname === "/set-webhook") {
         const hook = `${url.origin}/`;
-        const body = { url: hook };
+        await tg(env, "deleteWebhook", { drop_pending_updates: false });
+        const body = { url: hook, allowed_updates: ["message", "callback_query"] };
         if (env.WEBHOOK_SECRET) body.secret_token = env.WEBHOOK_SECRET;
         const r = await tg(env, "setWebhook", body);
-        return new Response(JSON.stringify(r, null, 2), { headers: { "Content-Type": "application/json" } });
+        const info = await tg(env, "getWebhookInfo", {});
+        return new Response(JSON.stringify({ set: r, info }, null, 2), { headers: { "Content-Type": "application/json" } });
       }
       if (url.pathname === "/debug") {
         const key = String(env.GEMINI_API_KEY || "").trim();
