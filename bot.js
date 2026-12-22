@@ -1,4 +1,5 @@
 // بوت "مؤرخ" — نسخة Cloudflare Worker (webhook)
+// نسخة 6.1 — تحديث أمان الويبهوك
 // المطلوب: TELEGRAM_BOT_TOKEN , GEMINI_API_KEY
 // اختياري: HISTORY (KV) , WEBHOOK_SECRET , ADMIN_ID , GEMINI_MODEL
 
