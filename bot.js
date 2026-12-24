@@ -1,5 +1,5 @@
 // بوت "مؤرخ" — نسخة Cloudflare Worker (webhook)
-// نسخة 6.1 — تحديث أمان الويبهوك
+// نسخة 9 — مادة لكل صف + إرسال الملفات + بنك أسئلة نصي
 // المطلوب: TELEGRAM_BOT_TOKEN , GEMINI_API_KEY
 // اختياري: HISTORY (KV) , WEBHOOK_SECRET , ADMIN_ID , GEMINI_MODEL
 
@@ -53,6 +53,7 @@ const HELP = `إزاي تستخدم البوت:
 /start — ترحيب وتعريف بالبوت
 /help — الرسالة دي
 /reset — مسح سياق المحادثة
+/مادة — إضافة أسئلة أو محتوى نصي (للمدرس)
 
 ملاحظة: الإجابات تعليمية ومبسطة، ودايماً راجع كتاب المدرسة في التفاصيل اللي عليها امتحان.`;
 
@@ -114,9 +115,11 @@ async function sendKeyboard(env, chatId, text, keyboard) {
 }
 
 const GRADE_KEYBOARD = [
-  [{ text: "أولى إعدادي", callback_data: "grade:أولى إعدادي" }, { text: "تانية إعدادي", callback_data: "grade:تانية إعدادي" }],
-  [{ text: "تالتة إعدادي", callback_data: "grade:تالتة إعدادي" }, { text: "أولى ثانوي", callback_data: "grade:أولى ثانوي" }],
-  [{ text: "تانية ثانوي", callback_data: "grade:تانية ثانوي" }, { text: "تالتة ثانوي", callback_data: "grade:تالتة ثانوي" }],
+  [{ text: "رابعة ابتدائي", callback_data: "grade:رابعة ابتدائي" }, { text: "خامسة ابتدائي", callback_data: "grade:خامسة ابتدائي" }],
+  [{ text: "سادسة ابتدائي", callback_data: "grade:سادسة ابتدائي" }, { text: "أولى إعدادي", callback_data: "grade:أولى إعدادي" }],
+  [{ text: "تانية إعدادي", callback_data: "grade:تانية إعدادي" }, { text: "تالتة إعدادي", callback_data: "grade:تالتة إعدادي" }],
+  [{ text: "أولى ثانوي", callback_data: "grade:أولى ثانوي" }, { text: "تانية ثانوي", callback_data: "grade:تانية ثانوي" }],
+  [{ text: "تالتة ثانوي", callback_data: "grade:تالتة ثانوي" }],
   [{ text: "أنا مش طالب — مهتم بالتاريخ", callback_data: "grade:__enthusiast__" }],
 ];
 
@@ -261,9 +264,50 @@ function toBase64(buf) {
 }
 
 const MAT_LIMIT = 40000;
+const FILES_MAX = 20;
 
-async function getMaterial(env) {
+async function getFiles(env) {
+  if (!env.HISTORY) return [];
+  const raw = await env.HISTORY.get("files");
+  try { return raw ? JSON.parse(raw) : []; } catch { return []; }
+}
+
+async function addFile(env, entry) {
+  const list = await getFiles(env);
+  list.push(entry);
+  await kvPut(env, "files", JSON.stringify(list.slice(-FILES_MAX)));
+}
+
+async function sendStoredFile(env, chatId, entry) {
+  if (entry.kind === "photo") {
+    return tg(env, "sendPhoto", { chat_id: chatId, photo: entry.fid, caption: entry.name });
+  }
+  return tg(env, "sendDocument", { chat_id: chatId, document: entry.fid, caption: entry.name });
+}
+
+
+function detectGrade(text) {
+  const t = String(text || "").toLowerCase();
+  if (!t) return "";
+  const ord = /رابع|4/.test(t) ? 1
+    : /خامس|5/.test(t) ? 2
+    : /سادس|ستة|6/.test(t) ? 3
+    : /اول|أول|1/.test(t) ? 1
+    : /تاني|ثاني|2/.test(t) ? 2
+    : /تالت|ثالث|3/.test(t) ? 3
+    : 0;
+  if (/ابتدائي|ابتدائى/.test(t) && ord) return ["رابعة ابتدائي", "خامسة ابتدائي", "سادسة ابتدائي"][ord - 1];
+  if (/إعدادي|اعدادي/.test(t) && ord) return ["أولى إعدادي", "تانية إعدادي", "تالتة إعدادي"][ord - 1];
+  if (/ثانوي/.test(t) && ord) return ["أولى ثانوي", "تانية ثانوي", "تالتة ثانوي"][ord - 1];
+  return "";
+}
+
+async function getMaterial(env, grade) {
   if (!env.HISTORY) return "";
+  if (grade) {
+    const own = await env.HISTORY.get(`mat:${grade}`);
+    if (own) return own.slice(0, MAT_LIMIT);
+  }
   const shared = await env.HISTORY.get("mat");
   return shared ? shared.slice(0, MAT_LIMIT) : "";
 }
@@ -332,12 +376,66 @@ async function handleMaterial(env, chatId, msg) {
     await send(env, chatId, "الملف طلع فاضي أو مش مقروء. جرّب ملف تاني.");
     return;
   }
+  const gradeKey = detectGrade(msg.caption) || detectGrade(msg.document && msg.document.file_name) || "";
+  if (gradeKey) {
+    const prev = await env.HISTORY.get(`mat:${gradeKey}`);
+    const merged = (prev ? prev + "\n\n---\n\n" : "") + text;
+    await kvPut(env, `mat:${gradeKey}`, merged.slice(0, MAT_LIMIT * 2));
+  }
   if (!(await kvPut(env, "mat", text))) {
     await send(env, chatId, "معلش، مقدرتش أحفظ الملف. ممكن يكون حد الحفظ اليومي خلص، جرّبي بكرة.");
     return;
   }
+  const entryName = String(msg.caption || (msg.document && msg.document.file_name) || (isPdf ? "ملزمة" : "صورة")).slice(0, 60).trim();
+  await addFile(env, {
+    fid: doc.file_id,
+    kind: isPdf ? "doc" : "photo",
+    mime: isPdf ? "application/pdf" : mime,
+    name: entryName,
+    grade: gradeKey || "",
+  });
   const cut = text.length > MAT_LIMIT ? `\n⚠️ الملف طويل، فهستخدم أول ${MAT_LIMIT} حرف بس.` : "";
-  await send(env, chatId, `قريت الملف ✅ (${text.length} حرف)\nمن دلوقتي هجاوب من المادة دي الأول، وأقولك لو السؤال مش موجود فيها.${cut}`);
+  const gradeLine = gradeKey ? `\nمربوط بصف: ${gradeKey}` : "\nمش مربوط بصف — لو عايزاه لصف معين اكتبي اسم الصف في التعليق.";
+  await send(env, chatId, `قريت الملف ✅ (${text.length} حرف)\nاسمه عندي: ${entryName}${gradeLine}\nهجاوب من المادة دي الأول، وأقدر أبعته للطالب لما يحتاجه.${cut}`);
+}
+
+// ===== مادة نصية (أسئلة/محتوى مكتوب) — منفصلة عن الملزمة =====
+const MAT_TEXT_LIMIT = 40000;
+
+function matQKey(grade) {
+  const g = String(grade || "").replace(/[^\p{L}\p{N}]+/gu, "_").slice(0, 24) || "all";
+  return "mat:q:" + g;
+}
+
+async function materialGate(env, chatId) {
+  const adminId = String(env.ADMIN_ID || "").trim();
+  if (adminId) {
+    if (String(chatId) !== adminId) return { ok: false, msg: "رفع المواد للمدرس بس 🙏 اكتب سؤالك وأنا أجاوبك." };
+    return { ok: true };
+  }
+  if (!env.HISTORY) return { ok: false, msg: "الذاكرة مش متظبطة، فمش هقدر أحفظ 🙏" };
+  const owner = await env.HISTORY.get("mat:owner");
+  if (owner && String(owner) !== String(chatId)) return { ok: false, msg: "رفع المواد للمدرس بس 🙏 اكتب سؤالك وأنا أجاوبك." };
+  if (!owner) await kvPut(env, "mat:owner", String(chatId));
+  return { ok: true };
+}
+
+async function getQuestionBank(env, prof) {
+  if (!env.HISTORY) return "";
+  const raw = await env.HISTORY.get(matQKey(prof && prof.grade));
+  return raw ? raw.slice(0, MAT_TEXT_LIMIT) : "";
+}
+
+async function appendTextMaterial(env, chatId, prof, text) {
+  const key = matQKey(prof && prof.grade);
+  const add = String(text || "").trim();
+  if (!add) return;
+  if (add.length > 3500) { await send(env, chatId, "الرسالة طويلة أوي، قسّميها على جزئين."); return; }
+  const prev = (await env.HISTORY.get(key)) || "";
+  const next = (prev ? prev + "\n\n" : "") + add;
+  if (next.length > MAT_TEXT_LIMIT) { await send(env, chatId, "بنك الأسئلة وصل الحد. اكتبي /خلص، أو امسحيه وابدأي من جديد."); return; }
+  if (!(await kvPut(env, key, next))) { await send(env, chatId, "معلش، مقدرتش أحفظ. جرّبي تاني بعد شوية."); return; }
+  await send(env, chatId, `اتضاف ✅ (${add.length} حرف، الإجمالي ${next.length})`);
 }
 
 async function handleUpdate(env, update) {
@@ -368,6 +466,19 @@ async function handleUpdate(env, update) {
   }
   if (cmd === "/help") { await send(env, chatId, HELP); return; }
   if (cmd === "/reset") { await saveHistory(env, chatId, []); await send(env, chatId, RESET_DONE); return; }
+  if (cmd === "/مادة" || cmd === "/ماده" || cmd === "/questions") {
+    const gate = await materialGate(env, chatId);
+    if (!gate.ok) { await send(env, chatId, gate.msg); return; }
+    await saveProfile(env, chatId, Object.assign({}, prof || {}, { matMode: "q" }));
+    await send(env, chatId, "تمام ✅ ابعت الأسئلة نص عادي، وكل رسالة هتتضاف لبنك الأسئلة. اكتب /خلص لما تخلص.");
+    return;
+  }
+  if (cmd === "/خلص" || cmd === "/done") {
+    if (env.HISTORY && prof && prof.matMode) await saveProfile(env, chatId, Object.assign({}, prof, { matMode: null }));
+    const n = (await getQuestionBank(env, prof)).length;
+    await send(env, chatId, `تم ✅ بنك الأسئلة فيه ${n} حرف.`);
+    return;
+  }
 
   if (env.HISTORY && prof && prof.step === "name") {
     if (looksLikeQuestion(text)) {
@@ -399,6 +510,11 @@ async function handleUpdate(env, update) {
     }
   }
 
+  if (env.HISTORY && prof && prof.matMode === "q") {
+    await appendTextMaterial(env, chatId, prof, text);
+    return;
+  }
+
   if (text.length > MAX_Q) { await send(env, chatId, TOO_LONG); return; }
 
   const rl = await checkRate(env, chatId, 12, 600);
@@ -410,11 +526,23 @@ async function handleUpdate(env, update) {
   let answer;
   try {
     const pl = profileLine(prof);
-    const mat = await getMaterial(env);
+    const mat = await getMaterial(env, prof && prof.grade ? prof.grade : "");
     let system = pl ? SYSTEM_PROMPT + "\n\nمعلومات عن السائل:\n" + pl : SYSTEM_PROMPT;
     if (mat) {
       system += "\n\nالمادة الرسمية للمعلم (دي المرجع الأول، اعتمد عليها قبل أي معلومة تانية):\n" + mat;
       system += "\n\nلو السؤال مش موجود في المادة دي، جاوب من معرفتك العامة، ووضّح في سطر قصير في الآخر إن دي مش في الملزمة.";
+    }
+    const qb = await getQuestionBank(env, prof);
+    if (qb) {
+      system += "\n\nأسئلة المعلم المكتوبة (بنك أسئلة، استخدمها كمادة مرجعية زي الملزمة):\n" + qb;
+      if (!mat) system += "\n\nلو السؤال مش موجود في الأسئلة دي، جاوب من معرفتك العامة، ووضّح في سطر قصير إن دي مش في ملزمة المعلم.";
+    }
+    const allFiles = await getFiles(env);
+    const gradeOf = prof && prof.grade ? prof.grade : "";
+    const storedFiles = allFiles.filter((f) => !f.grade || !gradeOf || f.grade === gradeOf);
+    if (storedFiles.length) {
+      system += "\n\nملفات عندك وتقدر تبعتها للطالب: " + storedFiles.map((f) => f.name).join(" | ");
+      system += "\n\nقواعد الإرسال: لو جزء من إجابتك محتاج صورة أو ملف من دول، ضيف في آخر ردك سطر لوحده بالشكل: [[SEND:الاسم]] (الاسم زي ما هو مكتوب فوق بالظبط). لو الطالب طلب الملزمة صراحة ابعتها على طول. ولو مش متأكد إنه محتاجها، اسأله الأول: تحب أبعتهالك؟ ومتبعتهاش غير لما يقول أيوه.";
     }
     answer = await askGemini(env, system, buildInput(turns, text));
   } catch (e) {
@@ -424,9 +552,22 @@ async function handleUpdate(env, update) {
     return;
   }
 
+  const toSend = [];
+  answer = String(answer).replace(/\[\[SEND:\s*([^\]]+)\]\]/g, (m, name) => {
+    toSend.push(String(name).trim());
+    return "";
+  }).trim();
+
   turns.push({ q: text, a: answer });
   await saveHistory(env, chatId, turns);
   await send(env, chatId, answer);
+  if (toSend.length) {
+    const list = await getFiles(env);
+    for (const name of toSend.slice(0, 2)) {
+      const f = list.find((x) => x.name === name) || list.find((x) => x.name.includes(name) || name.includes(x.name));
+      if (f) await sendStoredFile(env, chatId, f);
+    }
+  }
 }
 
 export default {
